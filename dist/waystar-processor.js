@@ -2760,6 +2760,9 @@ async function runWaystarOnPage(page, account, opts) {
 
     // Aggregate office-level counters for the summary.
     let totMatched = 0, totTob327 = 0, allUnmatched = [];
+    // A claim can appear in more than one Excel for the same day (e.g. a manual Kinnser
+    // run plus the scheduled run). Correct each Waystar claim id only once per office run.
+    const correctedIds = new Set();
 
     for (const excelPath of excelFiles) {
         const insurance = readInsuranceFromExcel(excelPath) || "";
@@ -2780,7 +2783,12 @@ async function runWaystarOnPage(page, account, opts) {
         // Correct eligible 327 claims: duplicate-date 327s AND TCODE 327s for
         // Senior Whole Health (incl. BID). Other 327s (TCODE for other payers,
         // Partnership, etc.) are enriched with Claim ID/URL but NOT corrected.
-        const correctable = (result.enriched || []).filter(e => e.eligible).map(e => ({ ...e, insurance: e.insurance || insurance }));
+        const correctable = (result.enriched || []).filter(e => e.eligible).map(e => ({ ...e, insurance: e.insurance || insurance }))
+            .filter(e => {
+                if (correctedIds.has(e.claimId)) { log(`  ⏭️  Claim #${e.claimNo} (id ${e.claimId}) already corrected in an earlier file this run — skipping`); return false; }
+                correctedIds.add(e.claimId);
+                return true;
+            });
         const skippedByReason = (result.enriched || []).filter(e => !e.eligible).map(e => ({ ...e, insurance: e.insurance || insurance }));
 
         let correction = null;
