@@ -1813,18 +1813,27 @@ async function rewriteFallonMavServiceLines(page) {
     });
 }
 
-// Insurance tab: clear the Prior Auth field entirely (Fallon MAV "Not T Code").
-// Returns { found, before, after, changed }.
-async function clearPriorAuth(page) {
+// Insurance tab (Fallon MAV "Not T Code"): remove ONLY the "NOT T CODE" phrase from
+// Prior Auth and keep the rest (e.g. "NOT T CODE PUM2625" -> "PUM2625"). Also matches
+// "NOT T-CODE", "NOT TCODE", "NOT-T CODE", "NOT A T CODE" (case-insensitive). If the
+// phrase is not in the field, the field is left untouched.
+// Returns { found, before, after, changed, stuck }.
+async function stripNotTcodeFromPriorAuth(page) {
     return await page.evaluate(() => {
         const el = document.getElementById("ins_FV2_priorauth");
         if (!el) return { found: false };
         const before = (el.value || "");
-        if (before.trim() === "") return { found: true, before, after: "", changed: false };
+        const after = before
+            .replace(/\bNOT[\s-]*(?:A\s+)?T[\s-]*CODE\b/ig, " ")
+            .replace(/\s{2,}/g, " ")
+            .trim()
+            .replace(/^[\s\-,;:\/]+|[\s\-,;:\/]+$/g, "")
+            .trim();
+        if (after === before.trim()) return { found: true, before, after: before.trim(), changed: false, stuck: true };
         el.focus();
-        el.value = "";
+        el.value = after;
         ["input", "change", "blur"].forEach(t => el.dispatchEvent(new Event(t, { bubbles: true })));
-        return { found: true, before, after: el.value, changed: el.value === "" };
+        return { found: true, before, after: el.value, changed: true, stuck: el.value === after };
     });
 }
 
@@ -1955,7 +1964,7 @@ async function correctClaim(page, claim, submit, confirmFn) {
         // not contain it, leave the field untouched.
         // MA Commonwealth Care Alliance / Tufts / Fallon / Fallon MAV: common checks only,
         // except Fallon (non-MAV) T-code claims (strip T Code) and Fallon MAV "Not T Code"
-        // claims (Prior Auth cleared entirely). Any failure in these Fallon steps blocks Save Draft.
+        // claims ("NOT T CODE" removed from Prior Auth, rest kept). Any failure in these Fallon steps blocks Save Draft.
         const maCommonOnly = ["cca", "tufts", "fallon", "fallonmav", "other"].includes(r.correctionType);
         const fallonProblems = [];
         if (claim.isFallonMavNotT) {
@@ -1964,17 +1973,17 @@ async function correctClaim(page, claim, submit, confirmFn) {
             } catch (e) {
                 step("fail", "Insurance tab", `could not open Insurance tab: ${e.message}`);
             }
-            const pa = await clearPriorAuth(page);
+            const pa = await stripNotTcodeFromPriorAuth(page);
             if (!pa.found) {
                 fallonProblems.push("Prior Auth field not found");
-                step("fail", "Prior Auth (Fallon MAV)", "field #ins_FV2_priorauth NOT found on Insurance tab — Prior Auth NOT cleared");
+                step("fail", "Prior Auth (Fallon MAV)", "field #ins_FV2_priorauth NOT found on Insurance tab — Prior Auth NOT edited");
             } else {
                 r.priorAuthBefore = pa.before;
                 r.priorAuthAfter = pa.after;
                 r.priorAuthChanged = !!pa.changed;
-                if (pa.changed) step("done", "Prior Auth (Fallon MAV)", `"${pa.before}" → cleared`);
-                else if (pa.before.trim() === "") step("info", "Prior Auth (Fallon MAV)", "already blank");
-                else { fallonProblems.push("Prior Auth not cleared"); step("fail", "Prior Auth (Fallon MAV)", `still "${pa.after}" after clearing`); }
+                if (pa.changed && pa.stuck) step("done", "Prior Auth (Fallon MAV)", `"${pa.before}" → "${pa.after}" (NOT T CODE removed)`);
+                else if (pa.changed) { fallonProblems.push("Prior Auth change did not stick"); step("fail", "Prior Auth (Fallon MAV)", `field shows "${pa.after}" after removing NOT T CODE from "${pa.before}"`); }
+                else step("info", "Prior Auth (Fallon MAV)", `"${pa.before}" — no NOT T CODE phrase found, left unchanged`);
             }
             await screenshot(page, `PRIORAUTH_${claim.claimNo}`);
         } else if (r.correctionType !== "partnership" && (!maCommonOnly || claim.isFallonTcode)) {
