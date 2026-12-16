@@ -6754,7 +6754,7 @@ async function processPendingApprovalRecords(page, insuranceHelper, selectedInsu
         console.log(`These records had TOB changed to 327 and will stay in Pending Approval`);
         for (const rec of recordsMultipleSNStayInPA) {
             try {
-                const deselected = await page.evaluate((mrn, billingPeriod) => {
+                const deselected = await page.evaluate(({ mrn, billingPeriod }) => {
                     const rows = Array.from(document.querySelectorAll('table tbody tr'));
                     for (const row of rows) {
                         const text = row.textContent || '';
@@ -6767,7 +6767,7 @@ async function processPendingApprovalRecords(page, insuranceHelper, selectedInsu
                         }
                     }
                     return false;
-                }, rec.mrn, rec.billingPeriod);
+                }, { mrn: rec.mrn, billingPeriod: rec.billingPeriod });
                 if (deselected) {
                     console.log(`  ✓ Deselected: MRN ${rec.mrn} (${rec.insurance}) - ${rec.reason}`);
                 } else {
