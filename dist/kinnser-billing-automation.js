@@ -5370,7 +5370,7 @@ async function processPendingApprovalRecords(page, insuranceHelper, selectedInsu
                 // Re-find edit button fresh from current page (table may have reloaded)
                 let editButtonId = record.editButtonId;
                 try {
-                    const freshEditId = await page.evaluate((mrn, billingPeriod) => {
+                    const freshEditId = await page.evaluate(({ mrn, billingPeriod }) => {
                         const rows = Array.from(document.querySelectorAll('table tbody tr'));
                         for (const row of rows) {
                             const text = row.textContent || '';
@@ -5389,7 +5389,7 @@ async function processPendingApprovalRecords(page, insuranceHelper, selectedInsu
                             }
                         }
                         return null;
-                    }, record.mrn, record.billingPeriodText);
+                    }, { mrn: record.mrn, billingPeriod: record.billingPeriodText });
                     if (freshEditId) {
                         editButtonId = freshEditId;
                         console.log(`  Found fresh edit button: ${editButtonId}`);
@@ -5608,7 +5608,7 @@ async function processPendingApprovalRecords(page, insuranceHelper, selectedInsu
                     console.log(`  Step 1: Opening claim edit screen...`);
                     let editButtonId = record.editButtonId;
                     try {
-                        const freshEditId = await page.evaluate((mrn, billingPeriod) => {
+                        const freshEditId = await page.evaluate(({ mrn, billingPeriod }) => {
                             const rows = Array.from(document.querySelectorAll('table tbody tr'));
                             for (const row of rows) {
                                 const text = row.textContent || '';
@@ -5629,7 +5629,7 @@ async function processPendingApprovalRecords(page, insuranceHelper, selectedInsu
                                 }
                             }
                             return null;
-                        }, record.mrn, record.billingPeriodText);
+                        }, { mrn: record.mrn, billingPeriod: record.billingPeriodText });
                         if (freshEditId) editButtonId = freshEditId;
                     } catch (e) {}
                     await page.waitForSelector(`#${editButtonId}`, { timeout: 15000 });
@@ -5929,7 +5929,7 @@ async function processPendingApprovalRecords(page, insuranceHelper, selectedInsu
                 console.log(`  Step 3: Opening claim edit screen...`);
                 let editButtonId = record.editButtonId;
                 try {
-                    const freshEditId = await page.evaluate((mrn, billingPeriod) => {
+                    const freshEditId = await page.evaluate(({ mrn, billingPeriod }) => {
                         const rows = Array.from(document.querySelectorAll('table tbody tr'));
                         for (const row of rows) {
                             const text = row.textContent || '';
@@ -5948,7 +5948,7 @@ async function processPendingApprovalRecords(page, insuranceHelper, selectedInsu
                             }
                         }
                         return null;
-                    }, record.mrn, record.billingPeriodText);
+                    }, { mrn: record.mrn, billingPeriod: record.billingPeriodText });
                     if (freshEditId) editButtonId = freshEditId;
                 } catch (e) {}
                 await page.waitForSelector(`#${editButtonId}`, { timeout: 15000 });
@@ -6171,7 +6171,7 @@ async function processPendingApprovalRecords(page, insuranceHelper, selectedInsu
                 // Re-find edit button fresh from current page (table may have reloaded)
                 let editButtonId = record.editButtonId;
                 try {
-                    const freshEditId = await page.evaluate((mrn, billingPeriod) => {
+                    const freshEditId = await page.evaluate(({ mrn, billingPeriod }) => {
                         const rows = Array.from(document.querySelectorAll('table tbody tr'));
                         for (const row of rows) {
                             const text = row.textContent || '';
@@ -6190,7 +6190,7 @@ async function processPendingApprovalRecords(page, insuranceHelper, selectedInsu
                             }
                         }
                         return null;
-                    }, record.mrn, record.billingPeriodText);
+                    }, { mrn: record.mrn, billingPeriod: record.billingPeriodText });
                     if (freshEditId) {
                         editButtonId = freshEditId;
                         console.log(`  Found fresh edit button: ${editButtonId}`);
