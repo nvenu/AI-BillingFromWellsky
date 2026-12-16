@@ -368,7 +368,18 @@ async function switchAccount(page, account) {
     let inputSel = await findInput();
     if (!inputSel) {
         await screenshot(page, "ERROR_account_input_not_found");
-        throw new Error("Waystar account search input not found");
+        // Diagnostics: say WHERE we are and what the page shows, so the cause is visible in the log/email.
+        let diag = "";
+        try {
+            const info = await page.evaluate(() => ({
+                title: document.title || "",
+                text: ((document.body && document.body.innerText) || "").replace(/\s+/g, " ").trim().slice(0, 300),
+                inputs: Array.from(document.querySelectorAll("input")).slice(0, 8).map(i => `${i.type}:${i.id || i.name || i.className}`).join(", ")
+            }));
+            diag = ` | URL: ${page.url()} | title: "${info.title}" | page text: "${info.text}" | inputs: [${info.inputs}]`;
+        } catch (e) { diag = ` | URL: ${page.url()} (page not readable: ${e.message})`; }
+        log(`  ❌ Account search input missing${diag}`);
+        throw new Error("Waystar account search input not found" + diag);
     }
 
     // Clear and type the account name to trigger autocomplete suggestions.
