@@ -78,6 +78,85 @@ app.get("/api/logs/stream", (req, res) => {
         }
     });
 });
+// ---------------------------------------------------------------------------
+// Kinnser two-factor authentication: the login waits here for the authenticator code,
+// which a user types into the box on the Billing page (POST /api/kinnser-2fa).
+//   KINNSER_2FA_TIMEOUT_MIN  minutes to wait for the code (default 10)
+//   KINNSER_2FA_NOTIFY       who is emailed when a code is needed (default SMTP_USER)
+//   PUBLIC_URL               link used in that email
+// The code is never logged or stored.
+// ---------------------------------------------------------------------------
+const KINNSER_2FA_TIMEOUT_MS = (() => { const m = parseInt(process.env.KINNSER_2FA_TIMEOUT_MIN, 10); return (Number.isInteger(m) && m > 0 ? m : 10) * 60 * 1000; })();
+let twoFactor = { pending: false };
+function finishTwoFactor(code) {
+    const resolve = twoFactor.resolve;
+    if (twoFactor.timer) clearInterval(twoFactor.timer);
+    twoFactor = { pending: false };
+    if (resolve) resolve(code);
+}
+async function notifyTwoFactorNeeded() {
+    const to = process.env.KINNSER_2FA_NOTIFY || process.env.SMTP_USER;
+    if (!to) return;
+    try {
+        const { sendEmail } = require('./email-helper');
+        const link = (process.env.PUBLIC_URL || "https://billingfromwellsky.solifetec.com").replace(/\/+$/, "") + "/billing";
+        await sendEmail({
+            to,
+            subject: "🔐 Kinnser needs the authenticator code",
+            body: `The Kinnser billing run is waiting at the two-factor step.\n\n` +
+                `Open ${link} and enter the current code from the authenticator app.\n` +
+                `It waits ${Math.round(KINNSER_2FA_TIMEOUT_MS / 60000)} minutes; after that the run stops.`,
+            attachments: []
+        });
+    }
+    catch (e) {
+        console.error(`⚠️  Could not send the 2FA notification email: ${e.message}`);
+    }
+}
+(0, kinnser_billing_automation_1.setTwoFactorCodeProvider)((info) => new Promise((resolve) => {
+    if (twoFactor.pending) finishTwoFactor(null); // only one Kinnser login runs at a time
+    const now = Date.now();
+    twoFactor = {
+        pending: true, requestedAt: now, expiresAt: now + KINNSER_2FA_TIMEOUT_MS,
+        attempt: (info && info.attempt) || 1,
+        error: String((info && info.error) || "").slice(0, 200),
+        resolve, timer: null
+    };
+    twoFactor.timer = setInterval(() => {
+        if (!twoFactor.pending) return;
+        if (Date.now() >= twoFactor.expiresAt) {
+            broadcastLog(`⏱  Kinnser authenticator code not entered within ${Math.round(KINNSER_2FA_TIMEOUT_MS / 60000)} min — login stopped`);
+            finishTwoFactor(null);
+        }
+        else if (stopRequested) {
+            broadcastLog(`⏹  Stop requested while waiting for the Kinnser authenticator code`);
+            finishTwoFactor(null);
+        }
+    }, 1000);
+    broadcastLog(`🔐 KINNSER 2FA: enter the authenticator code on the Billing page (waiting ${Math.round(KINNSER_2FA_TIMEOUT_MS / 60000)} min)`);
+    if (twoFactor.attempt === 1) notifyTwoFactorNeeded();
+}));
+app.get("/api/kinnser-2fa", (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!twoFactor.pending) return res.json({ pending: false });
+    res.json({
+        pending: true, requestedAt: twoFactor.requestedAt, attempt: twoFactor.attempt, error: twoFactor.error,
+        secondsLeft: Math.max(0, Math.round((twoFactor.expiresAt - Date.now()) / 1000))
+    });
+});
+app.post("/api/kinnser-2fa", (req, res) => {
+    const origin = req.headers.origin;
+    if (origin) {
+        try { if (new URL(origin).host !== req.headers.host) return res.status(403).json({ error: "Cross-site request blocked." }); }
+        catch (e) { return res.status(403).json({ error: "Bad origin." }); }
+    }
+    const code = String((req.body && req.body.code) || "").replace(/[\s-]/g, "");
+    if (!/^\d{4,10}$/.test(code)) return res.status(400).json({ error: "Enter the 4–10 digit code from the authenticator app." });
+    if (!twoFactor.pending) return res.status(409).json({ error: "Kinnser is not waiting for a code right now." });
+    broadcastLog("🔐 Authenticator code received — continuing Kinnser login");
+    finishTwoFactor(code);
+    res.json({ ok: true });
+});
 // Health check
 app.get("/health", (req, res) => {
     res.json({
@@ -897,11 +976,87 @@ app.get("/billing", (req, res) => {
         </div>
       </div>
 
+      <!-- Kinnser two-factor code box (shown while a Kinnser login waits for the code) -->
+      <div id="twofaModal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.55); z-index:10000; align-items:center; justify-content:center;">
+        <div style="background:#fff; border-radius:10px; padding:24px; width:min(420px, 92vw); box-shadow:0 10px 30px rgba(0,0,0,0.3);">
+          <h2 style="margin:0 0 8px; font-size:20px; color:#1a202c;">🔐 Kinnser verification code</h2>
+          <p style="margin:0 0 12px; color:#4a5568; font-size:14px;">Kinnser is asking for two-factor authentication. Enter the current code from the authenticator app.</p>
+          <p id="twofaError" style="display:none; margin:0 0 12px; color:#c53030; font-size:13px;"></p>
+          <form id="twofaForm" onsubmit="submit2fa(event)">
+            <input id="twofaCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="10" placeholder="123456" style="width:100%; font-size:24px; letter-spacing:6px; text-align:center; padding:10px; border:1px solid #cbd5e0; border-radius:6px; box-sizing:border-box;">
+            <button id="twofaSubmit" type="submit" style="margin-top:12px; width:100%; padding:12px; background:#2b6cb0; color:#fff; border:none; border-radius:6px; font-weight:600; font-size:15px; cursor:pointer;">Submit code</button>
+          </form>
+          <p id="twofaTimer" style="margin:10px 0 0; color:#718096; font-size:12px; text-align:center;"></p>
+        </div>
+      </div>
+
       <script>
         let currentOffice = null;
         let eventSource = null;
         let autoScrollEnabled = true;
         let automationRunning = false;
+
+        // Kinnser two-factor code box: poll the server and show the box while it waits.
+        let twofaShownFor = null;
+        async function check2fa() {
+          try {
+            const r = await fetch('/api/kinnser-2fa', { cache: 'no-store' });
+            const s = await r.json();
+            const modal = document.getElementById('twofaModal');
+            if (s.pending) {
+              const key = s.requestedAt + ':' + s.attempt;
+              if (twofaShownFor !== key) {
+                twofaShownFor = key;
+                document.getElementById('twofaCode').value = '';
+                const btn = document.getElementById('twofaSubmit');
+                btn.disabled = false; btn.textContent = 'Submit code';
+                const err = document.getElementById('twofaError');
+                if (s.attempt > 1) {
+                  err.textContent = 'The previous code was not accepted' + (s.error ? ' (' + s.error + ')' : '') + '. Enter the new code.';
+                  err.style.display = 'block';
+                } else {
+                  err.style.display = 'none';
+                }
+                modal.style.display = 'flex';
+                setTimeout(function () { document.getElementById('twofaCode').focus(); }, 50);
+              }
+              const m = Math.floor(s.secondsLeft / 60), sec = s.secondsLeft % 60;
+              document.getElementById('twofaTimer').textContent = 'Waiting for the code: ' + m + ':' + (sec < 10 ? '0' : '') + sec + ' left';
+            } else if (modal.style.display !== 'none') {
+              modal.style.display = 'none';
+              twofaShownFor = null;
+            }
+          } catch (e) { }
+        }
+        async function submit2fa(ev) {
+          ev.preventDefault();
+          const code = document.getElementById('twofaCode').value.replace(/[ -]/g, '');
+          const err = document.getElementById('twofaError');
+          if (!/^[0-9]{4,10}$/.test(code)) {
+            err.textContent = 'Enter the numeric code from the authenticator app.';
+            err.style.display = 'block';
+            return;
+          }
+          const btn = document.getElementById('twofaSubmit');
+          btn.disabled = true; btn.textContent = 'Sending...';
+          try {
+            const r = await fetch('/api/kinnser-2fa', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: code }) });
+            const j = await r.json().catch(function () { return {}; });
+            if (!r.ok) {
+              err.textContent = j.error || 'Could not send the code.';
+              err.style.display = 'block';
+              btn.disabled = false; btn.textContent = 'Submit code';
+              return;
+            }
+            document.getElementById('twofaModal').style.display = 'none';
+          } catch (e) {
+            err.textContent = 'Network error, try again.';
+            err.style.display = 'block';
+            btn.disabled = false; btn.textContent = 'Submit code';
+          }
+        }
+        check2fa();
+        setInterval(check2fa, 3000);
         
         // Connect to live log stream
         function connectToLogStream() {
@@ -915,6 +1070,7 @@ app.get("/billing", (req, res) => {
           eventSource.onmessage = function(event) {
             const data = JSON.parse(event.data);
             appendToConsole(data.timestamp, data.message);
+            if (data.message && data.message.indexOf('KINNSER 2FA') !== -1) check2fa();
             // Check if automation completed
             if (data.message && (data.message.includes('Cleaning up browser') || data.message.includes('Automation complete') || data.message.includes('Error in billing automation'))) {
               automationRunning = false;

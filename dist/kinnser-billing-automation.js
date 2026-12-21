@@ -35,6 +35,7 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.setLogBroadcaster = setLogBroadcaster;
 exports.setStopCheckFunction = setStopCheckFunction;
+exports.setTwoFactorCodeProvider = setTwoFactorCodeProvider;
 exports.loginAndProcessOffices = loginAndProcessOffices;
 exports.recordEmailManifest = recordEmailManifest;
 exports.updateEmailManifest = updateEmailManifest;
@@ -105,6 +106,21 @@ function setStopCheckFunction(checkFn) {
 }
 function isStopRequested() {
     return stopCheckFunction ? stopCheckFunction() : false;
+}
+// Two-factor code provider (set by the server): async ({ attempt, prompt, error, url }) => code | null.
+// The server shows a code box on the Billing page and resolves with what the user types.
+let twoFactorCodeProvider = null;
+function setTwoFactorCodeProvider(fn) {
+    twoFactorCodeProvider = typeof fn === "function" ? fn : null;
+}
+// Saved browser session (cookies incl. any "remember this device" cookie) so Kinnser does
+// not ask for the authenticator code on every run. Contains session cookies — gitignored, 0600.
+// Turn off with KINNSER_REMEMBER_SESSION=false.
+function kinnserStatePath() {
+    return path.join(process.cwd(), '.kinnser-browser-state.json');
+}
+function kinnserRememberSession() {
+    return process.env.KINNSER_REMEMBER_SESSION !== 'false';
 }
 // Helper: Extract PDF from claim print view
 // Strategy: Extract Angular scope keys from the row, call the PDF generation API directly
@@ -960,9 +976,23 @@ async function loginAndProcessOffices(officeValue = 'all', selectedInsurances = 
         browser = await playwright_1.chromium.launch({
             headless: process.env.HEADLESS !== 'false' // headless unless explicitly set to 'false'
         });
-        const context = await browser.newContext({
-            acceptDownloads: true
-        });
+        // Reuse the saved Kinnser session (if any) so the two-factor code is not asked every run.
+        let context;
+        const statePath = kinnserStatePath();
+        if (kinnserRememberSession() && fs.existsSync(statePath)) {
+            try {
+                context = await browser.newContext({ acceptDownloads: true, storageState: statePath });
+                console.log("✓ Loaded saved Kinnser session");
+            }
+            catch (e) {
+                console.log(`⚠  Saved Kinnser session could not be loaded (${e.message}) — starting a fresh session`);
+            }
+        }
+        if (!context) {
+            context = await browser.newContext({
+                acceptDownloads: true
+            });
+        }
         const page = await context.newPage();
         // Set up selective dialog handler
         // Auto-accept login confirmation, but allow approval confirmations to be handled by code
@@ -1331,6 +1361,140 @@ async function waitForLoadingToComplete(page) {
     await page.waitForTimeout(500);
     console.log("✓ Loading complete");
 }
+// ---------------------------------------------------------------------------
+// Kinnser two-factor authentication (authenticator code)
+// ---------------------------------------------------------------------------
+// Words that identify a verification-code page. Kept specific so a normal Kinnser page
+// (inbox, billing) is never mistaken for it.
+const KINNSER_2FA_TEXT = "(verification code|authenticator|one[- ]?time (pass)?code|one[- ]?time password|security code|passcode|2-step|two[- ]step|two[- ]factor|multi[- ]factor|\\bmfa\\b|enter (the|your) code|\\d[- ]digit code)";
+// Inspect the current page: is it asking for a verification code?
+async function detectKinnserTwoFactor(page) {
+    return await page.evaluate((reSrc) => {
+        const re = new RegExp(reSrc, "i");
+        const text = ((document.body && document.body.innerText) || "").replace(/\s+/g, " ").trim();
+        const visible = (el) => {
+            const r = el.getBoundingClientRect();
+            const cs = window.getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && cs.visibility !== "hidden" && cs.display !== "none";
+        };
+        const inputs = Array.from(document.querySelectorAll("input")).filter(i =>
+            !/^(hidden|password|checkbox|radio|submit|button|image|file|reset)$/i.test(i.type || "text") &&
+            visible(i) && !/user|email|login/i.test(`${i.name || ""} ${i.id || ""}`));
+        const hasMainMenu = !!document.querySelector("a.menuButton");
+        const m = text.match(re);
+        const err = text.match(/[^.]*(invalid|incorrect|expired|not valid|try again|did not match|failed)[^.]*\.?/i);
+        return {
+            present: !!m && inputs.length > 0 && !hasMainMenu,
+            prompt: m ? text.slice(Math.max(0, m.index - 80), m.index + 160) : "",
+            error: err ? err[0].trim().slice(0, 200) : "",
+            inputs: inputs.map(i => `${i.type || "text"}#${i.id || ""}[name=${i.name || ""}][maxlength=${i.maxLength}]`),
+            url: location.href
+        };
+    }, KINNSER_2FA_TEXT);
+}
+// Ask for the code: the server's code box on the Billing page, or the terminal for a CLI run.
+async function requestKinnserTwoFactorCode(info) {
+    if (twoFactorCodeProvider) return await twoFactorCodeProvider(info);
+    if (process.stdin.isTTY) {
+        const rl = require("readline").createInterface({ input: process.stdin, output: process.stdout });
+        const answer = await new Promise(res => rl.question("Kinnser authenticator code: ", res));
+        rl.close();
+        return answer;
+    }
+    throw new Error("Kinnser asked for an authenticator code but no code entry is available (run from the server UI)");
+}
+// Type the code into the verification page, tick "remember this device" if offered, and submit.
+async function enterKinnserTwoFactorCode(page, code) {
+    const how = await page.evaluate((digits) => {
+        const visible = (el) => {
+            const r = el.getBoundingClientRect();
+            const cs = window.getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && cs.visibility !== "hidden" && cs.display !== "none";
+        };
+        document.querySelectorAll("[data-solt-otp],[data-solt-otp-submit]").forEach(el => {
+            el.removeAttribute("data-solt-otp"); el.removeAttribute("data-solt-otp-submit");
+        });
+        const inputs = Array.from(document.querySelectorAll("input")).filter(i =>
+            !/^(hidden|password|checkbox|radio|submit|button|image|file|reset)$/i.test(i.type || "text") &&
+            visible(i) && !/user|email|login/i.test(`${i.name || ""} ${i.id || ""}`));
+        // One box per digit (e.g. 6 boxes with maxlength 1).
+        const boxes = inputs.filter(i => i.maxLength === 1);
+        let mode = "";
+        if (boxes.length >= 4 && boxes.length >= digits.length) {
+            boxes.slice(0, digits.length).forEach((b, k) => b.setAttribute("data-solt-otp", String(k)));
+            mode = `split:${boxes.length}`;
+        } else {
+            const pick = inputs.find(i => (i.autocomplete || "") === "one-time-code")
+                || inputs.find(i => /code|otp|token|mfa|2fa|verif|passcode/i.test(`${i.name || ""} ${i.id || ""} ${i.placeholder || ""}`))
+                || inputs.find(i => /^(tel|number)$/i.test(i.type || ""))
+                || inputs[0];
+            if (!pick) return { mode: "", remember: false, submit: false };
+            pick.setAttribute("data-solt-otp", "all");
+            mode = `input:${pick.id || pick.name || pick.type}`;
+        }
+        // "Remember this device" / "Trust this browser" checkbox, if present.
+        let remember = false;
+        for (const cb of Array.from(document.querySelectorAll("input[type=checkbox]"))) {
+            const label = (cb.closest("label") || document.querySelector(`label[for="${cb.id}"]`) || cb.parentElement || {}).textContent || "";
+            if (/remember|trust|don.?t ask/i.test(label)) {
+                if (!cb.checked) cb.click();
+                remember = cb.checked;
+                break;
+            }
+        }
+        // Submit / Verify button.
+        const btn = Array.from(document.querySelectorAll("button, input[type=submit], input[type=button], a.btn"))
+            .filter(visible)
+            .find(b => /verify|submit|continue|sign ?in|log ?in|next|confirm/i.test(`${b.textContent || ""} ${b.value || ""}`));
+        if (btn) btn.setAttribute("data-solt-otp-submit", "1");
+        return { mode, remember, submit: !!btn };
+    }, code);
+    if (!how.mode) throw new Error("Kinnser verification page: no code input field found");
+    if (how.mode.startsWith("split:")) {
+        for (let k = 0; k < code.length; k++) await page.fill(`[data-solt-otp="${k}"]`, code[k]);
+    } else {
+        await page.fill('[data-solt-otp="all"]', code);
+    }
+    console.log(`  ✓ Code typed (${how.mode})${how.remember ? ", 'remember this device' ticked" : ""}`);
+    if (how.submit) await page.click('[data-solt-otp-submit="1"]');
+    else await page.press('[data-solt-otp="all"], [data-solt-otp="0"]', 'Enter');
+    console.log(`  ✓ Code submitted`);
+    await page.waitForLoadState("domcontentloaded", { timeout: 60000 }).catch(() => { });
+    await page.waitForTimeout(3000);
+    await page.waitForLoadState("networkidle", { timeout: 20000 }).catch(() => { });
+}
+// If Kinnser shows a verification-code page, ask for the code and enter it (up to 3 tries).
+// No-op when there is no such page.
+async function handleKinnserTwoFactor(page) {
+    const MAX_TRIES = 3;
+    let lastError = "";
+    for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
+        const info = await detectKinnserTwoFactor(page).catch(() => ({ present: false }));
+        if (!info.present) {
+            if (attempt > 1) console.log("✓ Kinnser two-factor verification passed");
+            return;
+        }
+        if (attempt > 1) lastError = info.error || "code not accepted";
+        console.log(`\n🔐 KINNSER 2FA: verification code requested (try ${attempt}/${MAX_TRIES})`);
+        console.log(`  Page: ${info.url}`);
+        console.log(`  Prompt: "${info.prompt}"`);
+        console.log(`  Inputs: ${info.inputs.join(", ")}`);
+        if (lastError) console.log(`  Previous code rejected: ${lastError}`);
+        try {
+            const shot = path.join(process.cwd(), "downloads", `kinnser-2fa-${Date.now()}.png`);
+            await page.screenshot({ path: shot });
+            console.log(`  📸 Screenshot: ${shot}`);
+        } catch (e) { }
+        const raw = await requestKinnserTwoFactorCode({ attempt, prompt: info.prompt, error: lastError, url: info.url });
+        const code = String(raw || "").replace(/[\s-]/g, "");
+        if (!code) throw new Error("Kinnser authenticator code was not entered in time — login stopped");
+        if (!/^\d{4,10}$/.test(code)) throw new Error("Kinnser authenticator code must be 4–10 digits");
+        await enterKinnserTwoFactorCode(page, code);
+    }
+    const after = await detectKinnserTwoFactor(page).catch(() => ({ present: false }));
+    if (after.present) throw new Error(`Kinnser rejected the authenticator code ${MAX_TRIES} times${after.error ? ` (${after.error})` : ""} — login stopped`);
+    console.log("✓ Kinnser two-factor verification passed");
+}
 async function performLogin(page) {
     const username = process.env.KINNSER_USER;
     const password = process.env.KINNSER_PASS;
@@ -1352,6 +1516,17 @@ async function performLogin(page) {
             waitUntil: "networkidle",
             timeout: 60000
         });
+    }
+    // Saved session still valid? Kinnser then shows no login form — skip the credential step.
+    const hasLoginForm = await page.$('input[name="username"], input#username').catch(() => null);
+    if (!hasLoginForm) {
+        await page.waitForTimeout(2000);
+        await handleKinnserTwoFactor(page);
+        if (!page.url().includes("login.cfm")) {
+            console.log("✓ Already logged in (saved Kinnser session), current URL:", page.url());
+            await saveKinnserSession(page);
+            return;
+        }
     }
     console.log("Filling in credentials...");
     try {
@@ -1385,6 +1560,9 @@ async function performLogin(page) {
     }
     // Wait a bit for any redirects
     await page.waitForTimeout(3000);
+    // Two-factor authentication: if Kinnser asks for an authenticator code, get it from the
+    // Billing page (or terminal) and enter it. Does nothing when no code is asked for.
+    await handleKinnserTwoFactor(page);
     // Verify login success - should not be on login page
     const currentUrl = page.url();
     if (currentUrl.includes("login.cfm")) {
@@ -1398,6 +1576,19 @@ async function performLogin(page) {
         throw new Error("Login failed - check credentials or MFA requirements");
     }
     console.log("✓ Logged in successfully, current URL:", currentUrl);
+    await saveKinnserSession(page);
+}
+// Save cookies (incl. a "remember this device" cookie) for the next run. Best effort.
+async function saveKinnserSession(page) {
+    if (!kinnserRememberSession()) return;
+    try {
+        const p = kinnserStatePath();
+        await page.context().storageState({ path: p });
+        try { fs.chmodSync(p, 0o600); } catch (e) { }
+    }
+    catch (e) {
+        console.log(`⚠  Could not save Kinnser session: ${e.message}`);
+    }
 }
 async function navigateToBillingManager(page) {
     console.log("=== Navigating to Billing Manager ===");

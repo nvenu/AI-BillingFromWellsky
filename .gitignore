@@ -45,3 +45,5 @@ Thumbs.db
 
 # Build
 frontend/build/
+# Kinnser saved browser session (cookies)
+.kinnser-browser-state.json
