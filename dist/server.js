@@ -88,13 +88,94 @@ app.get("/api/logs/stream", (req, res) => {
 // ---------------------------------------------------------------------------
 const KINNSER_2FA_TIMEOUT_MS = (() => { const m = parseInt(process.env.KINNSER_2FA_TIMEOUT_MIN, 10); return (Number.isInteger(m) && m > 0 ? m : 10) * 60 * 1000; })();
 let twoFactor = { pending: false };
+let twoFactorTimeoutOverrideMs = null; // the scheduler waits longer than a manual run
+// ---------------------------------------------------------------------------
+// Read the WellSky sign-in code from a mailbox (Microsoft 365, via Microsoft Graph).
+// Kinnser emails the code to the Kinnser user; a mail rule forwards it to KINNSER_OTP_MAILBOX
+// ("FW: Your WellSky sign-in code" — "Your WellSky two-step verification code is: 704727").
+// Needs an Azure app registration with Mail.Read (application) limited to that mailbox:
+//   MS_TENANT_ID, MS_CLIENT_ID, MS_CLIENT_SECRET, KINNSER_OTP_MAILBOX
+// Optional: KINNSER_OTP_SUBJECT (default "WellSky sign-in code"),
+//           KINNSER_OTP_MAILBOX_WAIT_MIN (default 5), KINNSER_OTP_POLL_SEC (default 10).
+// Off unless all four required settings are present. The code box on the website still works.
+// ---------------------------------------------------------------------------
+const usedOtpMessageIds = new Set();
+function otpMailboxConfigured() {
+    return !!(process.env.MS_TENANT_ID && process.env.MS_CLIENT_ID && process.env.MS_CLIENT_SECRET && process.env.KINNSER_OTP_MAILBOX);
+}
+async function graphAccessToken() {
+    const r = await fetch(`https://login.microsoftonline.com/${encodeURIComponent(process.env.MS_TENANT_ID)}/oauth2/v2.0/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+            client_id: process.env.MS_CLIENT_ID, client_secret: process.env.MS_CLIENT_SECRET,
+            scope: "https://graph.microsoft.com/.default", grant_type: "client_credentials"
+        })
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.access_token) throw new Error(`Microsoft sign-in failed: ${j.error_description || j.error || r.status}`);
+    return j.access_token;
+}
+function extractWellSkyCode(text) {
+    const plain = String(text || "").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ");
+    const m = plain.match(/two-step verification code is:?\s*([0-9]{6})\b/i);
+    return m ? m[1] : null;
+}
+// Newest unused WellSky code received after sinceMs, or null.
+async function findWellSkyCodeInMailbox(sinceMs) {
+    const token = await graphAccessToken();
+    const since = new Date(sinceMs).toISOString();
+    const url = `https://graph.microsoft.com/v1.0/users/${encodeURIComponent(process.env.KINNSER_OTP_MAILBOX)}/messages` +
+        `?$filter=${encodeURIComponent(`receivedDateTime ge ${since}`)}` +
+        `&$orderby=${encodeURIComponent("receivedDateTime desc")}&$top=15&$select=id,subject,receivedDateTime,bodyPreview,body`;
+    const r = await fetch(url, { headers: { Authorization: `Bearer ${token}`, Prefer: 'outlook.body-content-type="text"' } });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(`Mailbox read failed: ${(j.error && (j.error.code + " " + j.error.message)) || r.status}`);
+    const subjectPart = (process.env.KINNSER_OTP_SUBJECT || "WellSky sign-in code").toLowerCase();
+    for (const m of (j.value || [])) {
+        if (usedOtpMessageIds.has(m.id)) continue;
+        if (!String(m.subject || "").toLowerCase().includes(subjectPart)) continue;
+        const code = extractWellSkyCode(m.bodyPreview) || extractWellSkyCode(m.body && m.body.content);
+        if (code) return { code, id: m.id, receivedAt: m.receivedDateTime };
+    }
+    return null;
+}
+// Poll the mailbox for the code of THIS request; hand it to the login when found.
+async function readCodeFromMailbox(requestId, timeoutMs) {
+    const waitMs = Math.min(timeoutMs, (parseInt(process.env.KINNSER_OTP_MAILBOX_WAIT_MIN, 10) > 0 ? parseInt(process.env.KINNSER_OTP_MAILBOX_WAIT_MIN, 10) : 5) * 60 * 1000);
+    const pollMs = (parseInt(process.env.KINNSER_OTP_POLL_SEC, 10) > 0 ? parseInt(process.env.KINNSER_OTP_POLL_SEC, 10) : 10) * 1000;
+    const sinceMs = requestId - 2 * 60 * 1000; // the code is sent when the password is submitted, just before
+    const until = Date.now() + waitMs;
+    let lastErr = "";
+    broadcastLog(`📬 Looking for the WellSky sign-in code in ${process.env.KINNSER_OTP_MAILBOX}...`);
+    while (Date.now() < until) {
+        if (!twoFactor.pending || twoFactor.requestedAt !== requestId) return; // entered on the website / finished
+        try {
+            const hit = await findWellSkyCodeInMailbox(sinceMs);
+            if (hit && twoFactor.pending && twoFactor.requestedAt === requestId) {
+                usedOtpMessageIds.add(hit.id);
+                broadcastLog(`📬 WellSky sign-in code read from the mailbox (email received ${hit.receivedAt}) — continuing login`);
+                finishTwoFactor(hit.code);
+                return;
+            }
+        }
+        catch (e) {
+            if (e.message !== lastErr) { lastErr = e.message; console.error(`⚠️  ${e.message}`); broadcastLog(`⚠️  ${e.message}`); }
+        }
+        await new Promise(r => setTimeout(r, pollMs));
+    }
+    if (twoFactor.pending && twoFactor.requestedAt === requestId) {
+        broadcastLog(`⚠️  No WellSky sign-in code found in the mailbox within ${Math.round(waitMs / 60000)} min — enter it on the Billing page`);
+        notifyTwoFactorNeeded(Math.max(0, twoFactor.expiresAt - Date.now()));
+    }
+}
 function finishTwoFactor(code) {
     const resolve = twoFactor.resolve;
     if (twoFactor.timer) clearInterval(twoFactor.timer);
     twoFactor = { pending: false };
     if (resolve) resolve(code);
 }
-async function notifyTwoFactorNeeded() {
+async function notifyTwoFactorNeeded(timeoutMs) {
     const to = process.env.KINNSER_2FA_NOTIFY || process.env.SMTP_USER;
     if (!to) return;
     try {
@@ -102,10 +183,11 @@ async function notifyTwoFactorNeeded() {
         const link = (process.env.PUBLIC_URL || "https://billingfromwellsky.solifetec.com").replace(/\/+$/, "") + "/billing";
         await sendEmail({
             to,
-            subject: "🔐 Kinnser needs the authenticator code",
-            body: `The Kinnser billing run is waiting at the two-factor step.\n\n` +
-                `Open ${link} and enter the current code from the authenticator app.\n` +
-                `It waits ${Math.round(KINNSER_2FA_TIMEOUT_MS / 60000)} minutes; after that the run stops.`,
+            subject: "🔐 Kinnser needs the verification code",
+            body: `The Kinnser billing run is waiting at the two-step verification page.\n\n` +
+                `Kinnser has emailed a 6-digit code to the Kinnser user's mailbox.\n` +
+                `Open ${link} and enter that code (or a backup code).\n` +
+                `It waits ${Math.round((timeoutMs || KINNSER_2FA_TIMEOUT_MS) / 60000)} minutes; after that the run stops.`,
             attachments: []
         });
     }
@@ -116,8 +198,9 @@ async function notifyTwoFactorNeeded() {
 (0, kinnser_billing_automation_1.setTwoFactorCodeProvider)((info) => new Promise((resolve) => {
     if (twoFactor.pending) finishTwoFactor(null); // only one Kinnser login runs at a time
     const now = Date.now();
+    const timeoutMs = twoFactorTimeoutOverrideMs || KINNSER_2FA_TIMEOUT_MS;
     twoFactor = {
-        pending: true, requestedAt: now, expiresAt: now + KINNSER_2FA_TIMEOUT_MS,
+        pending: true, requestedAt: now, expiresAt: now + timeoutMs,
         attempt: (info && info.attempt) || 1,
         error: String((info && info.error) || "").slice(0, 200),
         resolve, timer: null
@@ -125,7 +208,7 @@ async function notifyTwoFactorNeeded() {
     twoFactor.timer = setInterval(() => {
         if (!twoFactor.pending) return;
         if (Date.now() >= twoFactor.expiresAt) {
-            broadcastLog(`⏱  Kinnser authenticator code not entered within ${Math.round(KINNSER_2FA_TIMEOUT_MS / 60000)} min — login stopped`);
+            broadcastLog(`⏱  Kinnser verification code not entered within ${Math.round(timeoutMs / 60000)} min — login stopped`);
             finishTwoFactor(null);
         }
         else if (stopRequested) {
@@ -133,8 +216,14 @@ async function notifyTwoFactorNeeded() {
             finishTwoFactor(null);
         }
     }, 1000);
-    broadcastLog(`🔐 KINNSER 2FA: enter the authenticator code on the Billing page (waiting ${Math.round(KINNSER_2FA_TIMEOUT_MS / 60000)} min)`);
-    if (twoFactor.attempt === 1) notifyTwoFactorNeeded();
+    broadcastLog(`🔐 KINNSER 2FA: enter the emailed verification code on the Billing page (waiting ${Math.round(timeoutMs / 60000)} min)`);
+    // First try: read the code from the mailbox automatically (if set up); email a person
+    // only if that is not set up or finds nothing. A rejected code always goes to a person.
+    if (twoFactor.attempt === 1) {
+        if (otpMailboxConfigured()) readCodeFromMailbox(now, timeoutMs).catch(e => console.error(`⚠️  Mailbox reader: ${e.message}`));
+        else notifyTwoFactorNeeded(timeoutMs);
+    }
+    else if (otpMailboxConfigured()) notifyTwoFactorNeeded(timeoutMs); // the code read from the mailbox was rejected
 }));
 app.get("/api/kinnser-2fa", (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -151,11 +240,68 @@ app.post("/api/kinnser-2fa", (req, res) => {
         catch (e) { return res.status(403).json({ error: "Bad origin." }); }
     }
     const code = String((req.body && req.body.code) || "").replace(/[\s-]/g, "");
-    if (!/^\d{4,10}$/.test(code)) return res.status(400).json({ error: "Enter the 4–10 digit code from the authenticator app." });
+    if (!/^[A-Za-z0-9]{4,20}$/.test(code)) return res.status(400).json({ error: "Enter the 6-digit code Kinnser emailed, or a backup code." });
     if (!twoFactor.pending) return res.status(409).json({ error: "Kinnser is not waiting for a code right now." });
     broadcastLog("🔐 Authenticator code received — continuing Kinnser login");
     finishTwoFactor(code);
     res.json({ ok: true });
+});
+// "Verify Kinnser login" (website button) and the scheduler's pre-run login: log in once,
+// enter the code if asked, and keep the trusted session for the rest of the day.
+let kinnserLoginJob = { running: false, lastError: "", lastErrorAt: null };
+async function ensureKinnserLogin(startedBy, timeoutMs) {
+    if (automationLock.running) throw new Error(`A run is already in progress ("${automationLock.office}")`);
+    automationLock = { running: true, office: "kinnser-login", startedAt: Date.now(), startedBy };
+    kinnserLoginJob = { running: true, lastError: "", lastErrorAt: null };
+    resetStopFlag();
+    twoFactorTimeoutOverrideMs = timeoutMs || null;
+    console.log(`🔐 Kinnser login check started (${startedBy})`);
+    broadcastLog(`🔐 Checking the Kinnser login (${startedBy})...`);
+    try {
+        const r = await (0, kinnser_billing_automation_1.kinnserLoginCheck)();
+        const st = (0, kinnser_billing_automation_1.getKinnserLoginStatus)();
+        broadcastLog(`✅ Kinnser login OK${r.codeUsed ? " (verification code accepted)" : " (no code needed)"}` +
+            (st.trustedUntil ? ` — device trusted until ${new Date(st.trustedUntil).toISOString()}` : ""));
+        kinnserLoginJob = { running: false, lastError: "", lastErrorAt: null };
+        return r;
+    }
+    catch (e) {
+        kinnserLoginJob = { running: false, lastError: e.message, lastErrorAt: Date.now() };
+        broadcastLog(`❌ Kinnser login failed: ${e.message}`);
+        throw e;
+    }
+    finally {
+        twoFactorTimeoutOverrideMs = null;
+        automationLock = { running: false, office: null, startedAt: null, startedBy: null };
+    }
+}
+app.get("/api/kinnser-login", (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const st = (0, kinnser_billing_automation_1.getKinnserLoginStatus)();
+    let nextRunAt = null;
+    try { if (process.env.DISABLE_SCHEDULER !== 'true') nextRunAt = msUntilNextRunIST().next.getTime(); } catch (e) { }
+    const runHours = parseFloat(process.env.KINNSER_CHAIN_HOURS) > 0 ? parseFloat(process.env.KINNSER_CHAIN_HOURS) : 4;
+    res.json({
+        checking: kinnserLoginJob.running,
+        waitingForCode: !!twoFactor.pending,
+        busy: automationLock.running,
+        busyWith: automationLock.running ? automationLock.office : null,
+        lastError: kinnserLoginJob.lastError, lastErrorAt: kinnserLoginJob.lastErrorAt,
+        lastLoginOkAt: st.lastLoginOkAt || null, lastVerifiedAt: st.lastVerifiedAt || null,
+        trustedUntil: st.trustedUntil || null,
+        nextRunAt,
+        coversNextRun: !!(st.trustedUntil && nextRunAt && st.trustedUntil > nextRunAt + runHours * 3600 * 1000)
+    });
+});
+app.post("/api/kinnser-login", (req, res) => {
+    const origin = req.headers.origin;
+    if (origin) {
+        try { if (new URL(origin).host !== req.headers.host) return res.status(403).json({ error: "Cross-site request blocked." }); }
+        catch (e) { return res.status(403).json({ error: "Bad origin." }); }
+    }
+    if (automationLock.running) return res.status(409).json({ error: `A run is in progress ("${automationLock.office}"). Try again when it finishes.` });
+    ensureKinnserLogin("website", null).catch(() => { });
+    res.json({ started: true });
 });
 // Health check
 app.get("/health", (req, res) => {
@@ -870,6 +1016,15 @@ app.get("/billing", (req, res) => {
         </div>
         
         <div class="main-content">
+          <!-- Kinnser two-step verification status -->
+          <div id="kinnserLoginPanel" style="margin: 0 0 20px; padding: 14px 16px; border: 1px solid #cbd5e0; border-radius: 8px; background: #f7fafc; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;">
+            <div>
+              <div style="font-weight: 600; color: #1a202c; margin-bottom: 4px;">🔐 Kinnser login (two-step verification)</div>
+              <div id="kinnserLoginStatus" style="font-size: 14px; color: #4a5568;">Checking...</div>
+            </div>
+            <button id="kinnserLoginBtn" onclick="startKinnserLogin()" style="padding: 10px 16px; background: #2b6cb0; color: #fff; border: none; border-radius: 6px; font-weight: 600; cursor: pointer;">Verify Kinnser login now</button>
+          </div>
+
           <h2 class="section-title">
             <svg width="24" height="24" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4"></path>
@@ -980,10 +1135,10 @@ app.get("/billing", (req, res) => {
       <div id="twofaModal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.55); z-index:10000; align-items:center; justify-content:center;">
         <div style="background:#fff; border-radius:10px; padding:24px; width:min(420px, 92vw); box-shadow:0 10px 30px rgba(0,0,0,0.3);">
           <h2 style="margin:0 0 8px; font-size:20px; color:#1a202c;">🔐 Kinnser verification code</h2>
-          <p style="margin:0 0 12px; color:#4a5568; font-size:14px;">Kinnser is asking for two-factor authentication. Enter the current code from the authenticator app.</p>
+          <p style="margin:0 0 12px; color:#4a5568; font-size:14px;">Kinnser is asking for two-step verification. Enter the 6-digit code Kinnser emailed, or a backup code.</p>
           <p id="twofaError" style="display:none; margin:0 0 12px; color:#c53030; font-size:13px;"></p>
           <form id="twofaForm" onsubmit="submit2fa(event)">
-            <input id="twofaCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="10" placeholder="123456" style="width:100%; font-size:24px; letter-spacing:6px; text-align:center; padding:10px; border:1px solid #cbd5e0; border-radius:6px; box-sizing:border-box;">
+            <input id="twofaCode" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="20" placeholder="123456" style="width:100%; font-size:24px; letter-spacing:6px; text-align:center; padding:10px; border:1px solid #cbd5e0; border-radius:6px; box-sizing:border-box;">
             <button id="twofaSubmit" type="submit" style="margin-top:12px; width:100%; padding:12px; background:#2b6cb0; color:#fff; border:none; border-radius:6px; font-weight:600; font-size:15px; cursor:pointer;">Submit code</button>
           </form>
           <p id="twofaTimer" style="margin:10px 0 0; color:#718096; font-size:12px; text-align:center;"></p>
@@ -1032,8 +1187,8 @@ app.get("/billing", (req, res) => {
           ev.preventDefault();
           const code = document.getElementById('twofaCode').value.replace(/[ -]/g, '');
           const err = document.getElementById('twofaError');
-          if (!/^[0-9]{4,10}$/.test(code)) {
-            err.textContent = 'Enter the numeric code from the authenticator app.';
+          if (!/^[A-Za-z0-9]{4,20}$/.test(code)) {
+            err.textContent = 'Enter the 6-digit code from the email, or a backup code.';
             err.style.display = 'block';
             return;
           }
@@ -1057,6 +1212,44 @@ app.get("/billing", (req, res) => {
         }
         check2fa();
         setInterval(check2fa, 3000);
+
+        // Kinnser login panel: shows whether the device is trusted for the next scheduled run.
+        function fmtTime(ms) { return new Date(ms).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' }); }
+        async function loadKinnserLogin() {
+          try {
+            const s = await (await fetch('/api/kinnser-login', { cache: 'no-store' })).json();
+            const el = document.getElementById('kinnserLoginStatus');
+            const btn = document.getElementById('kinnserLoginBtn');
+            let html = '';
+            if (s.checking) {
+              html = s.waitingForCode ? '⏳ Waiting for the verification code that Kinnser just emailed. Enter it in the code box.' : '⏳ Logging in to Kinnser...';
+            } else if (s.trustedUntil && s.trustedUntil > Date.now()) {
+              html = '✅ Verified. Kinnser will not ask for a code until <strong>' + fmtTime(s.trustedUntil) + '</strong>.';
+              if (s.nextRunAt && !s.coversNextRun) html += '<br>⚠️ That is before the next scheduled run (' + fmtTime(s.nextRunAt) + ') finishes, so the run will ask for a code. Verify again closer to the run.';
+              else if (s.nextRunAt) html += '<br>The next scheduled run (' + fmtTime(s.nextRunAt) + ') will not need a code.';
+            } else {
+              html = '⚠️ Not verified. The next run will ask for the code Kinnser emails' + (s.nextRunAt ? ' (next scheduled run: ' + fmtTime(s.nextRunAt) + ')' : '') + '.';
+            }
+            if (!s.checking && s.lastError) html += '<br><span style="color:#c53030;">Last attempt failed: ' + s.lastError.replace(/</g, '&lt;') + '</span>';
+            el.innerHTML = html;
+            btn.disabled = !!s.busy;
+            btn.style.opacity = s.busy ? '0.5' : '1';
+            btn.title = s.busy ? ('Busy: ' + (s.busyWith || 'a run is in progress')) : '';
+          } catch (e) { }
+        }
+        async function startKinnserLogin() {
+          const btn = document.getElementById('kinnserLoginBtn');
+          btn.disabled = true;
+          try {
+            const r = await fetch('/api/kinnser-login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+            const j = await r.json().catch(function () { return {}; });
+            if (!r.ok) alert(j.error || 'Could not start the Kinnser login.');
+          } catch (e) { alert('Network error.'); }
+          loadKinnserLogin();
+          setTimeout(check2fa, 4000);
+        }
+        loadKinnserLogin();
+        setInterval(loadKinnserLogin, 5000);
         
         // Connect to live log stream
         function connectToLogStream() {
@@ -2648,6 +2841,21 @@ async function runDailyChain(options = {}) {
     const startedAt = new Date().toISOString();
     const chain = buildDailyChain();
     const failures = [];
+    // Kinnser two-step verification: log in once BEFORE the chain. If the trusted device has
+    // expired, this asks for the emailed code (code box on the Billing page + email) and waits
+    // up to KINNSER_2FA_SCHEDULED_TIMEOUT_MIN (default 60). Every step then reuses the session.
+    try {
+        const waitMin = parseInt(process.env.KINNSER_2FA_SCHEDULED_TIMEOUT_MIN, 10) > 0 ? parseInt(process.env.KINNSER_2FA_SCHEDULED_TIMEOUT_MIN, 10) : 60;
+        await ensureKinnserLogin("scheduler", waitMin * 60 * 1000);
+    }
+    catch (e) {
+        const errMsg = e instanceof Error ? e.message : String(e);
+        console.error(`⛔ Scheduler: Kinnser login failed — today's chain NOT run: ${errMsg}`);
+        failures.push({ label: "Kinnser login (two-step verification) — daily chain not run", error: errMsg });
+        await notifyScheduleFailures(failures, startedAt);
+        scheduledChainRunning = false;
+        return;
+    }
     console.log(`\n${'='.repeat(80)}`);
     console.log(`⏰ DAILY SCHEDULED CHAIN STARTED (${startedAt}) - ${chain.length} steps`);
     console.log(`${'='.repeat(80)}`);
@@ -2676,6 +2884,12 @@ async function runDailyChain(options = {}) {
                 console.error(`${stepNum} ❌ FAILED: ${step.label} - ${errMsg}`);
                 broadcastLog(`${stepNum} ❌ FAILED: ${step.label} - ${errMsg}`);
                 failures.push({ label: step.label, error: errMsg });
+                // A missing/rejected verification code would make every later step wait too — stop.
+                if (/Kinnser (verification|authenticator) code/i.test(errMsg)) {
+                    console.error(`⛔ Stopping the daily chain: Kinnser verification code problem`);
+                    failures.push({ label: `Remaining ${chain.length - i - 1} step(s) not run`, error: "Stopped after the Kinnser verification code problem" });
+                    break;
+                }
                 // continue with next step
             }
         }
@@ -2806,7 +3020,8 @@ function scheduleDailyRun() {
     const { ms, next } = msUntilNextRunIST();
     const hours = Math.floor(ms / 3600000);
     const mins = Math.round((ms % 3600000) / 60000);
-    console.log(`⏰ Daily scheduler armed. Next run: ${next.toISOString()} (UTC) = 11:00 AM IST. In ~${hours}h ${mins}m.`);
+    const istLabel = `${String(SCHEDULE_HOUR_IST).padStart(2, "0")}:${String(SCHEDULE_MINUTE_IST).padStart(2, "0")} IST`;
+    console.log(`⏰ Daily scheduler armed. Next run: ${next.toISOString()} (UTC) = ${istLabel}. In ~${hours}h ${mins}m.`);
     setTimeout(async () => {
         try {
             await runDailyChain();

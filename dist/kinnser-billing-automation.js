@@ -36,6 +36,8 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.setLogBroadcaster = setLogBroadcaster;
 exports.setStopCheckFunction = setStopCheckFunction;
 exports.setTwoFactorCodeProvider = setTwoFactorCodeProvider;
+exports.kinnserLoginCheck = kinnserLoginCheck;
+exports.getKinnserLoginStatus = getKinnserLoginStatus;
 exports.loginAndProcessOffices = loginAndProcessOffices;
 exports.recordEmailManifest = recordEmailManifest;
 exports.updateEmailManifest = updateEmailManifest;
@@ -121,6 +123,52 @@ function kinnserStatePath() {
 }
 function kinnserRememberSession() {
     return process.env.KINNSER_REMEMBER_SESSION !== 'false';
+}
+// When the device was last verified with a code and how long Kinnser trusts it
+// ("Remember this device for 12 hours"). Shown on the Billing page.
+function kinnserStatusPath() {
+    return path.join(process.cwd(), '.kinnser-2fa-status.json');
+}
+function getKinnserLoginStatus() {
+    try { return JSON.parse(fs.readFileSync(kinnserStatusPath(), 'utf8')) || {}; }
+    catch (e) { return {}; }
+}
+function recordKinnserLogin(tf) {
+    try {
+        const st = getKinnserLoginStatus();
+        const now = Date.now();
+        st.lastLoginOkAt = now;
+        if (tf && tf.codeUsed) {
+            st.lastVerifiedAt = now;
+            const hours = parseFloat(process.env.KINNSER_TRUST_HOURS) > 0 ? parseFloat(process.env.KINNSER_TRUST_HOURS) : 12;
+            st.trustedUntil = (tf.remembered && kinnserRememberSession()) ? now + hours * 3600 * 1000 : null;
+        }
+        fs.writeFileSync(kinnserStatusPath(), JSON.stringify(st, null, 2));
+    }
+    catch (e) { }
+}
+// Log in only (no claims): used by the website's "Verify Kinnser login" button and by the
+// scheduler before the daily chain, so the code is asked once and the rest of the day's
+// steps reuse the trusted session.
+async function kinnserLoginCheck() {
+    let browser = null;
+    try {
+        browser = await playwright_1.chromium.launch({ headless: process.env.HEADLESS !== 'false' });
+        let context;
+        const statePath = kinnserStatePath();
+        if (kinnserRememberSession() && fs.existsSync(statePath)) {
+            try { context = await browser.newContext({ storageState: statePath }); }
+            catch (e) { console.log(`⚠  Saved Kinnser session could not be loaded (${e.message})`); }
+        }
+        if (!context) context = await browser.newContext();
+        const page = await context.newPage();
+        page.on('dialog', d => d.accept().catch(() => { }));
+        const tf = await performLogin(page);
+        return { ok: true, codeUsed: !!(tf && tf.codeUsed), remembered: !!(tf && tf.remembered) };
+    }
+    finally {
+        if (browser) await browser.close().catch(() => { });
+    }
 }
 // Helper: Extract PDF from claim print view
 // Strategy: Extract Angular scope keys from the row, call the PDF generation API directly
@@ -1381,10 +1429,12 @@ async function detectKinnserTwoFactor(page) {
             !/^(hidden|password|checkbox|radio|submit|button|image|file|reset)$/i.test(i.type || "text") &&
             visible(i) && !/user|email|login/i.test(`${i.name || ""} ${i.id || ""}`));
         const hasMainMenu = !!document.querySelector("a.menuButton");
+        // Kinnser's MFA page: https://kinnser.net/mfaChallenge.cfm with form #mfaChallengeForm / input #code.
+        const kinnserMfa = !!document.querySelector("#mfaChallengeForm input#code") || /mfaChallenge\.cfm/i.test(location.pathname);
         const m = text.match(re);
         const err = text.match(/[^.]*(invalid|incorrect|expired|not valid|try again|did not match|failed)[^.]*\.?/i);
         return {
-            present: !!m && inputs.length > 0 && !hasMainMenu,
+            present: (kinnserMfa || !!m) && inputs.length > 0 && !hasMainMenu,
             prompt: m ? text.slice(Math.max(0, m.index - 80), m.index + 160) : "",
             error: err ? err[0].trim().slice(0, 200) : "",
             inputs: inputs.map(i => `${i.type || "text"}#${i.id || ""}[name=${i.name || ""}][maxlength=${i.maxLength}]`),
@@ -1424,7 +1474,8 @@ async function enterKinnserTwoFactorCode(page, code) {
             boxes.slice(0, digits.length).forEach((b, k) => b.setAttribute("data-solt-otp", String(k)));
             mode = `split:${boxes.length}`;
         } else {
-            const pick = inputs.find(i => (i.autocomplete || "") === "one-time-code")
+            const pick = inputs.find(i => i.id === "code" && i.closest("#mfaChallengeForm"))
+                || inputs.find(i => (i.autocomplete || "") === "one-time-code")
                 || inputs.find(i => /code|otp|token|mfa|2fa|verif|passcode/i.test(`${i.name || ""} ${i.id || ""} ${i.placeholder || ""}`))
                 || inputs.find(i => /^(tel|number)$/i.test(i.type || ""))
                 || inputs[0];
@@ -1434,7 +1485,9 @@ async function enterKinnserTwoFactorCode(page, code) {
         }
         // "Remember this device" / "Trust this browser" checkbox, if present.
         let remember = false;
-        for (const cb of Array.from(document.querySelectorAll("input[type=checkbox]"))) {
+        const rememberCb = document.getElementById("rememberDevice");
+        const checkboxes = rememberCb ? [rememberCb] : Array.from(document.querySelectorAll("input[type=checkbox]"));
+        for (const cb of checkboxes) {
             const label = (cb.closest("label") || document.querySelector(`label[for="${cb.id}"]`) || cb.parentElement || {}).textContent || "";
             if (/remember|trust|don.?t ask/i.test(label)) {
                 if (!cb.checked) cb.click();
@@ -1443,8 +1496,10 @@ async function enterKinnserTwoFactorCode(page, code) {
             }
         }
         // Submit / Verify button.
-        const btn = Array.from(document.querySelectorAll("button, input[type=submit], input[type=button], a.btn"))
+        const verifyBtn = document.getElementById("mfa_verify_btn");
+        const btn = (verifyBtn && visible(verifyBtn)) ? verifyBtn : Array.from(document.querySelectorAll("button, input[type=submit], input[type=button], a.btn"))
             .filter(visible)
+            .filter(b => !/resend/i.test(`${b.id || ""} ${b.textContent || ""} ${b.value || ""}`))
             .find(b => /verify|submit|continue|sign ?in|log ?in|next|confirm/i.test(`${b.textContent || ""} ${b.value || ""}`));
         if (btn) btn.setAttribute("data-solt-otp-submit", "1");
         return { mode, remember, submit: !!btn };
@@ -1462,17 +1517,19 @@ async function enterKinnserTwoFactorCode(page, code) {
     await page.waitForLoadState("domcontentloaded", { timeout: 60000 }).catch(() => { });
     await page.waitForTimeout(3000);
     await page.waitForLoadState("networkidle", { timeout: 20000 }).catch(() => { });
+    return !!how.remember;
 }
 // If Kinnser shows a verification-code page, ask for the code and enter it (up to 3 tries).
 // No-op when there is no such page.
 async function handleKinnserTwoFactor(page) {
     const MAX_TRIES = 3;
     let lastError = "";
+    let remembered = false;
     for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
         const info = await detectKinnserTwoFactor(page).catch(() => ({ present: false }));
         if (!info.present) {
             if (attempt > 1) console.log("✓ Kinnser two-factor verification passed");
-            return;
+            return { codeUsed: attempt > 1, remembered };
         }
         if (attempt > 1) lastError = info.error || "code not accepted";
         console.log(`\n🔐 KINNSER 2FA: verification code requested (try ${attempt}/${MAX_TRIES})`);
@@ -1487,13 +1544,14 @@ async function handleKinnserTwoFactor(page) {
         } catch (e) { }
         const raw = await requestKinnserTwoFactorCode({ attempt, prompt: info.prompt, error: lastError, url: info.url });
         const code = String(raw || "").replace(/[\s-]/g, "");
-        if (!code) throw new Error("Kinnser authenticator code was not entered in time — login stopped");
-        if (!/^\d{4,10}$/.test(code)) throw new Error("Kinnser authenticator code must be 4–10 digits");
-        await enterKinnserTwoFactorCode(page, code);
+        if (!code) throw new Error("Kinnser verification code was not entered in time — login stopped");
+        if (!/^[A-Za-z0-9]{4,20}$/.test(code)) throw new Error("Kinnser verification code must be 4–20 letters/digits (6-digit code or backup code)");
+        remembered = await enterKinnserTwoFactorCode(page, code);
     }
     const after = await detectKinnserTwoFactor(page).catch(() => ({ present: false }));
-    if (after.present) throw new Error(`Kinnser rejected the authenticator code ${MAX_TRIES} times${after.error ? ` (${after.error})` : ""} — login stopped`);
+    if (after.present) throw new Error(`Kinnser rejected the verification code ${MAX_TRIES} times${after.error ? ` (${after.error})` : ""} — login stopped`);
     console.log("✓ Kinnser two-factor verification passed");
+    return { codeUsed: true, remembered };
 }
 async function performLogin(page) {
     const username = process.env.KINNSER_USER;
@@ -1521,11 +1579,12 @@ async function performLogin(page) {
     const hasLoginForm = await page.$('input[name="username"], input#username').catch(() => null);
     if (!hasLoginForm) {
         await page.waitForTimeout(2000);
-        await handleKinnserTwoFactor(page);
+        const tf0 = await handleKinnserTwoFactor(page);
         if (!page.url().includes("login.cfm")) {
             console.log("✓ Already logged in (saved Kinnser session), current URL:", page.url());
             await saveKinnserSession(page);
-            return;
+            recordKinnserLogin(tf0);
+            return tf0;
         }
     }
     console.log("Filling in credentials...");
@@ -1562,7 +1621,7 @@ async function performLogin(page) {
     await page.waitForTimeout(3000);
     // Two-factor authentication: if Kinnser asks for an authenticator code, get it from the
     // Billing page (or terminal) and enter it. Does nothing when no code is asked for.
-    await handleKinnserTwoFactor(page);
+    const tf = await handleKinnserTwoFactor(page);
     // Verify login success - should not be on login page
     const currentUrl = page.url();
     if (currentUrl.includes("login.cfm")) {
@@ -1577,6 +1636,8 @@ async function performLogin(page) {
     }
     console.log("✓ Logged in successfully, current URL:", currentUrl);
     await saveKinnserSession(page);
+    recordKinnserLogin(tf);
+    return tf;
 }
 // Save cookies (incl. a "remember this device" cookie) for the next run. Best effort.
 async function saveKinnserSession(page) {
