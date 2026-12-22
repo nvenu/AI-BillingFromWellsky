@@ -1150,6 +1150,9 @@ app.get("/billing", (req, res) => {
         let eventSource = null;
         let autoScrollEnabled = true;
         let automationRunning = false;
+        let reconnectAttempts = 0;
+        let reconnectTimer = null;
+        const MAX_RECONNECTS = 8;
 
         // Kinnser two-factor code box: poll the server and show the box while it waits.
         let twofaShownFor = null;
@@ -1258,9 +1261,20 @@ app.get("/billing", (req, res) => {
           }
           
           automationRunning = true;
+          if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
           eventSource = new EventSource('/api/logs/stream');
-          
+
+          eventSource.onopen = function() {
+            // Connected (or reconnected): clear the failure counter. Note it only if we
+            // had been retrying, so a normal first connect stays quiet.
+            if (reconnectAttempts > 0) {
+              appendToConsole(new Date().toISOString(), '✓ Reconnected to live log stream');
+              reconnectAttempts = 0;
+            }
+          };
+
           eventSource.onmessage = function(event) {
+            reconnectAttempts = 0;
             const data = JSON.parse(event.data);
             appendToConsole(data.timestamp, data.message);
             if (data.message && data.message.indexOf('KINNSER 2FA') !== -1) check2fa();
@@ -1278,18 +1292,25 @@ app.get("/billing", (req, res) => {
           };
           
           eventSource.onerror = function(error) {
-            // Only reconnect if automation is still running
-            if (automationRunning) {
-              console.error('SSE Error:', error);
-              appendToConsole(new Date().toISOString(), '⚠️  Connection lost. Reconnecting...');
-              setTimeout(connectToLogStream, 3000);
-            } else {
-              // Automation finished, don't reconnect
-              if (eventSource) {
-                eventSource.close();
-                eventSource = null;
-              }
+            // Always close the failed stream so the browser's own auto-retry doesn't stack
+            // up alongside ours (that was causing a storm of reconnects).
+            if (eventSource) { eventSource.close(); eventSource = null; }
+            if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+            if (!automationRunning) return; // finished — nothing to reconnect to
+
+            reconnectAttempts++;
+            if (reconnectAttempts > MAX_RECONNECTS) {
+              // Give up quietly rather than looping forever (e.g. the server is down).
+              appendToConsole(new Date().toISOString(), '⚠️  Live log disconnected. Reload the page to reconnect.');
+              automationRunning = false;
+              return;
             }
+            // Notice ONCE, not on every attempt. Back off: 3s, 6s, 9s ... capped at 20s.
+            if (reconnectAttempts === 1) {
+              appendToConsole(new Date().toISOString(), '⚠️  Connection lost. Reconnecting...');
+            }
+            const delay = Math.min(3000 * reconnectAttempts, 20000);
+            reconnectTimer = setTimeout(connectToLogStream, delay);
           };
         }
         
