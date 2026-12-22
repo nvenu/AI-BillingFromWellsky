@@ -48,3 +48,4 @@ frontend/build/
 # Kinnser saved browser session (cookies)
 .kinnser-browser-state.json
 .kinnser-2fa-status.json
+.waystar-security-fails.json

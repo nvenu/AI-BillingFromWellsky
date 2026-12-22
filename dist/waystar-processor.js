@@ -243,6 +243,24 @@ function getSecurityAnswers() {
 // If the "Additional Authentication Required" security-question page is shown,
 // read the question, find the matching answer, type it, keep "Trust this device"
 // checked, and submit. No-op if the page isn't present.
+// Persist how many times Waystar has REJECTED the security answer. Waystar locks the
+// account after 5 wrong answers, so we stop trying after WAYSTAR_SECURITY_MAX_FAILS
+// (default 2) and require a human to fix the answer and clear this file.
+function securityFailPath() {
+    return path.join(process.cwd(), ".waystar-security-fails.json");
+}
+function readSecurityFails() {
+    try { return JSON.parse(fs.readFileSync(securityFailPath(), "utf8")) || { count: 0 }; }
+    catch (e) { return { count: 0 }; }
+}
+function writeSecurityFails(obj) {
+    try { fs.writeFileSync(securityFailPath(), JSON.stringify(obj, null, 2)); } catch (e) { /* best effort */ }
+}
+function securityMaxFails() {
+    const n = parseInt(process.env.WAYSTAR_SECURITY_MAX_FAILS, 10);
+    return Number.isInteger(n) && n > 0 ? n : 2;
+}
+
 async function handleSecurityQuestion(page) {
     // Detect the challenge page by its heading / prompt text.
     const info = await page.evaluate(() => {
@@ -259,6 +277,19 @@ async function handleSecurityQuestion(page) {
     if (!info.present) return false;
 
     log(`  🔐 Security question challenge: "${info.question}"`);
+    // LOCKOUT GUARD: if the answer was already rejected enough times, do NOT try again.
+    // Each wrong answer counts toward Waystar's 5-failure lockout.
+    const fails = readSecurityFails();
+    const MAX = securityMaxFails();
+    if ((fails.count || 0) >= MAX) {
+        await screenshot(page, "ERROR_security_question_guard");
+        throw new Error(
+            `Waystar security answer was already REJECTED ${fails.count} time(s). NOT answering again ` +
+            `to avoid the 5-failure account lockout. Fix the answer in WAYSTAR_SECURITY_ANSWERS (question: ` +
+            `"${fails.lastQuestion || info.question}"), then delete ${path.basename(securityFailPath())} to reset. ` +
+            `Tip: logging into Waystar once by hand with "Trust this device" ticked stops these challenges.`
+        );
+    }
     const answers = getSecurityAnswers();
     if (answers.length === 0) {
         await screenshot(page, "ERROR_security_question_no_answers");
@@ -329,6 +360,29 @@ async function handleSecurityQuestion(page) {
     await page.waitForTimeout(4000);
     await page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => {});
     await screenshot(page, "01b_after_security_question");
+
+    // Did Waystar ACCEPT the answer? If the challenge page is still showing, it was
+    // rejected — record it and stop now (don't cascade into the account-switch step,
+    // and don't let the next run blindly try again toward the 5-failure lockout).
+    const stillChallenged = await page.evaluate(() => {
+        const t = (document.body ? document.body.innerText : "") || "";
+        return /additional authentication required|security question/i.test(t) ||
+               /AdditionalAuthentication/i.test(location.href);
+    }).catch(() => false);
+    if (stillChallenged) {
+        const next = { count: (fails.count || 0) + 1, lastAt: new Date().toISOString(), lastQuestion: info.question };
+        writeSecurityFails(next);
+        await screenshot(page, "ERROR_security_answer_rejected");
+        throw new Error(
+            `Waystar did NOT accept the security answer for "${info.question}" (rejection ${next.count} of max ${MAX}). ` +
+            `NOT retrying — the account locks after 5 wrong answers. Verify the answer in WAYSTAR_SECURITY_ANSWERS, ` +
+            `then delete ${path.basename(securityFailPath())} to reset. ` +
+            `Best fix: log into Waystar once by hand and tick "Trust this device".`
+        );
+    }
+    // Accepted — clear any recorded failures.
+    if (fails.count) writeSecurityFails({ count: 0, lastAt: new Date().toISOString(), lastQuestion: info.question });
+    log(`  ✓ Security question accepted — device should now be trusted`);
     return true;
 }
 
